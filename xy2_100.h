@@ -34,8 +34,8 @@
 
 void xy2_100_init (void);
 
-// Send current galvo position via XY2-100 protocol
-// Called from stepper interrupt after position update
+// Send current galvo position via XY2-100 protocol.
+// Called from the stepper interrupt after the step position has been updated.
 void xy2_100_update (int32_t axis0_steps, int32_t axis1_steps);
 
 // Recalculate scale factors when settings change

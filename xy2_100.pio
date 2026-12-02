@@ -4,8 +4,16 @@
 ; Single State Machine drives both channels simultaneously:
 ;   OUT pin[0] = DATA_0 (channel 0, e.g. X or U)
 ;   OUT pin[1] = DATA_1 (channel 1, e.g. Y or V)
-;   side-set[0] = CLK   (rising edge latches data at receiver)
-;   side-set[1] = SYNC  (high during 20-bit frame)
+;   side-set[0] = CLK   (rising edge latches data at the receiver)
+;   side-set[1] = SYNC  (high for the first 19 bits, falls with bit 20's clock)
+;
+; One frame is exactly 20 clocks. Bit 20 is clocked with SYNC already low,
+; which is what the XY2-100 receivers use as the frame boundary.
+;
+; Each of the two words is fetched with its own pull noblock. When the FIFO
+; holds a new frame both words change together. When it is empty neither word
+; changes, so the last frame repeats and the clock never stops. That is what
+; holds the mirrors still between moves, so it must not glitch.
 ;
 ; Data format: two 32-bit words per frame
 ;   Word 0 bits[31:12]: 10 bit-pairs (bit positions 19..10), left-aligned
@@ -13,8 +21,8 @@
 ;   Each pair: [DATA_0_bit, DATA_1_bit]
 ;
 ; Timing:
-;   PIO clock = 4MHz → 2 cycles per bit → CLK output = 2MHz
-;   Frame = 20 bits × 500ns = 10µs → 100kHz frame rate
+;   PIO clock = 4MHz -> 2 cycles per bit -> CLK output = 2MHz
+;   Frame = 20 bits x 500ns = 10us -> 100kHz frame rate
 ;
 ; Pin mapping (DATA_0 and DATA_1 must be consecutive GPIOs):
 ;   OUT base  = DATA_0_PIN (2 pins: DATA_0, DATA_1)
@@ -25,19 +33,20 @@
 .side_set 2
 
 .wrap_target
-    ; --- Wait for data, start frame ---
-    pull block          side 0b00   ; Get word 0 from FIFO, SYNC=0 CLK=0 (inter-frame gap)
-    set x, 19          side 0b10   ; 20 bit-pairs total, raise SYNC
-loop0:
-    out pins, 2         side 0b10   ; Output 2 bits, CLK=0
-    jmp x-- loop0       side 0b11   ; CLK rising edge
-    ; After 10 out's, autopull loads word 1 from FIFO transparently (no extra cycle)
-    ; After 20 out's (x exhausted), loop exits
-
-    ; Inter-frame delay: ~10us gap (SYNC=0, CLK=0)
-    set y, 31           side 0b00 [7]  ; Frame done + 8 cycles delay
-delay:
-    jmp y-- delay       side 0b00      ; 32 iterations = 32 cycles
+    pull noblock        side 0b00       ; word 0, unchanged if the FIFO is empty
+    out pins, 2         side 0b10       ; bit 19, SYNC high, CLK low
+    set x, 7            side 0b11       ; clock it
+hi:
+    out pins, 2         side 0b10       ; bits 18..11
+    jmp x-- hi          side 0b11
+    pull noblock        side 0b10       ; word 1, unchanged if the FIFO is empty
+    out pins, 2         side 0b11       ; bit 10
+    set x, 7            side 0b10
+lo:
+    out pins, 2         side 0b11       ; bits 9..2
+    jmp x-- lo          side 0b10
+    out pins, 2         side 0b11       ; bit 1, last bit with SYNC high
+    out pins, 2         side 0b00       ; bit 0: SYNC falls, then the clock edge
 .wrap
 
 % c-sdk {
@@ -56,8 +65,9 @@ static inline void xy2_100_program_init(PIO pio, uint sm, uint offset,
     // side-set pins: 2 consecutive (CLK, SYNC)
     sm_config_set_sideset_pins(&c, clk_pin);
 
-    // Shift OSR left (MSB first), autopull at 20 bits (refill from FIFO when 20 bits shifted out)
-    sm_config_set_out_shift(&c, false, true, 20);
+    // Shift OSR left (MSB first). Each word is loaded by an explicit pull in
+    // the program, so autopull stays off.
+    sm_config_set_out_shift(&c, false, false, 32);
 
     // Join TX FIFO for 8-deep buffering
     sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_TX);
@@ -167,4 +177,40 @@ static inline void xy2_100_build_pair(uint16_t pos0, uint16_t pos1, bool parity_
     xy2_100_interleave(frame0, frame1, word0, word1);
 }
 
+%}
+
+;
+; xy2_100_inv: complementary outputs for the four XY2-100 pins above.
+; Reads DATA0, DATA1, CLK, SYNC (must already be four consecutive GPIOs)
+; and writes their inverses to four consecutive GPIOs, every system clock.
+; Skew is a few nanoseconds, fine for a 2 MHz XY2-100 bit clock.
+;
+.program xy2_100_inv
+.wrap_target
+    mov pins, ~pins
+.wrap
+
+% c-sdk {
+static inline void xy2_100_inv_program_init(PIO pio, uint sm, uint offset,
+                                            uint src_base, uint dst_base) {
+    pio_sm_config c = xy2_100_inv_program_get_default_config(offset);
+
+    sm_config_set_in_pins(&c, src_base);
+#if PICO_PIO_VERSION > 0
+    sm_config_set_in_pin_count(&c, 4);
+#endif
+    sm_config_set_out_pins(&c, dst_base, 4);
+    sm_config_set_clkdiv(&c, 1.f);
+
+    for (uint i = 0; i < 4; i++)
+        pio_gpio_init(pio, dst_base + i);
+
+    pio_sm_set_consecutive_pindirs(pio, sm, dst_base, 4, true);
+    // Drop the 2-cycle input synchronizer on the true outputs so the
+    // inverted edges stay aligned with them.
+    pio_set_input_sync_bypass_with_mask64(pio, 0xFULL << src_base, 0xFULL << src_base);
+
+    pio_sm_init(pio, sm, offset, &c);
+    pio_sm_set_enabled(pio, sm, true);
+}
 %}
